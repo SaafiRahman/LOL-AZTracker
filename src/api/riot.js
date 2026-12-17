@@ -3,10 +3,10 @@
 
 // Regional routes the user picks from.
 export const RIOT_REGIONS = [
-  { key: 'americas', label: 'Americas (NA, BR, LATAM, OCE)' },
+  { key: 'americas', label: 'Americas (NA, BR, LATAM)' },
   { key: 'europe', label: 'Europe (EUW, EUNE, TR, RU)' },
   { key: 'asia', label: 'Asia (KR, JP)' },
-  { key: 'sea', label: 'SEA' },
+  { key: 'sea', label: 'SEA (OCE, SG, TW, VN)' },
 ]
 
 // Queue filters, used two ways:
@@ -24,8 +24,8 @@ export const QUEUE_FILTERS = [
   { key: 'normal_sr', label: "Normal (Summoner's Rift)", queues: [400, 430, 480, 490], fetchParams: { type: 'normal' }, keep: (g) => [400, 430, 480, 490].includes(g.queueId) },
   { key: 'aram', label: 'ARAM', queues: [450], fetchParams: { queue: 450 }, keep: (g) => g.gameMode === 'ARAM' },
   // Arena queue ids drift across seasons, so date mode pages by `type: normal`
-  // (which Riot merges) and keeps only Arena (gameMode CHERRY) — catches them all.
-  { key: 'arena', label: 'Arena', queues: [], dateType: 'normal', dateKeepMode: 'CHERRY', fetchParams: { type: 'normal' }, keep: (g) => g.gameMode === 'CHERRY' },
+  // (which Riot merges) and `keep` picks out Arena (gameMode CHERRY).
+  { key: 'arena', label: 'Arena', queues: [], dateType: 'normal', fetchParams: { type: 'normal' }, keep: (g) => g.gameMode === 'CHERRY' },
 ]
 
 // Messages are written for players. Key and server problems are on our side,
@@ -52,11 +52,11 @@ function messageForStatus(status, fallback) {
   }
 }
 
-/**
- * Fetch recent games for a Riot ID.
- * @returns {Promise<Array<{matchId,championName,win,date}>>}
- */
-async function callProxy(search) {
+// One request to the proxy. Throws an Error with a player-facing message, plus
+// `status` and `retryAfter` (seconds) so src/importer.js can decide what to do.
+export async function callProxy(params) {
+  const search = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v != null && v !== '') search.set(k, String(v))
   let res
   try {
     res = await fetch(`/api/riot/matches?${search}`)
@@ -69,27 +69,11 @@ async function callProxy(search) {
   }
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error(messageForStatus(data.status || res.status, data.error))
+    const status = data.status || res.status
+    const err = new Error(messageForStatus(status, data.error))
+    err.status = status
+    err.retryAfter = data.retryAfter
+    throw err
   }
   return data
-}
-
-// "Last N" mode: one recent page, filtered client-side by gameMode.
-export async function importMatches({ gameName, tagLine, region, count = 20, fetchParams = {}, keep }) {
-  const search = new URLSearchParams({ gameName, tagLine, region, count: String(count) })
-  for (const [k, v] of Object.entries(fetchParams)) search.set(k, String(v))
-  const data = await callProxy(search)
-  return { games: keep ? data.games.filter(keep) : data.games }
-}
-
-// "By date" mode: page through the whole range for the given queue ids.
-export async function importMatchesByDate({ gameName, tagLine, region, queues = [], type, keepMode, startTime, endTime }) {
-  const search = new URLSearchParams({ gameName, tagLine, region, range: 'date' })
-  if (queues.length) search.set('queues', queues.join(','))
-  if (type) search.set('type', type)
-  if (keepMode) search.set('keepMode', keepMode)
-  if (startTime) search.set('startTime', String(startTime))
-  if (endTime) search.set('endTime', String(endTime))
-  const data = await callProxy(search)
-  return { games: data.games, totalFound: data.totalFound, truncated: data.truncated }
 }

@@ -1,51 +1,76 @@
 // Portable Riot API client — SERVER-SIDE ONLY (needs the secret API key).
 //
-// Used today by the Vite dev middleware (see vite.config.js). These functions
-// only depend on `fetch`, so they port unchanged to a serverless function
-// (Cloudflare Worker / Vercel) for production.
-//
-// `region` is a Riot *regional route*: 'americas' | 'europe' | 'asia' | 'sea'.
-// Account-V1 and Match-V5 both route by region, so we don't need the platform.
+// Shared by the Vite dev middleware (vite.config.js) and the Vercel function
+// (api/riot/matches.js). Imports run as many short requests driven by the
+// browser (see src/importer.js), so no single request can hit the function's
+// time limit:
+//   step=ids    → every match id in the range, plus the account's puuid
+//   step=games  → details for up to MAX_BATCH of those ids
+// When Riot rate-limits us we never sleep here; we report how long to wait.
 
+// Riot *regional routes*. `region` comes from the request and becomes part of
+// the hostname our API key is sent to, so only these exact values are allowed.
+const REGIONS = new Set(['americas', 'europe', 'asia', 'sea'])
 const host = (region) => `https://${region}.api.riotgames.com`
+// Account-V1 isn't served on `sea`; any other region can look up any account.
+const accountHost = (region) => host(region === 'sea' ? 'asia' : region)
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const MATCH_ID = /^[A-Z0-9]{2,5}_\d{1,15}$/
+const MAX_BATCH = 20
+const MAX_IDS = 2000
+const CONCURRENCY = 5
 
-// GET with one automatic retry on 429 (rate limit), honoring Retry-After.
-async function riotGet(url, apiKey, retriesLeft = 2) {
+function httpError(status, message, retryAfter) {
+  const e = new Error(message)
+  e.status = status
+  if (retryAfter) e.retryAfter = retryAfter
+  return e
+}
+
+async function riotGet(url, apiKey) {
   const res = await fetch(url, { headers: { 'X-Riot-Token': apiKey } })
-  if (res.status === 429 && retriesLeft > 0) {
-    const wait = Number(res.headers.get('Retry-After') || 2)
-    await sleep((wait + 1) * 1000)
-    return riotGet(url, apiKey, retriesLeft - 1)
+  if (res.status === 429) {
+    throw httpError(429, 'Riot API rate limit reached', Number(res.headers.get('Retry-After')) || 10)
   }
-  if (!res.ok) {
-    const err = new Error(`Riot API responded ${res.status}`)
-    err.status = res.status
-    throw err
-  }
+  if (!res.ok) throw httpError(res.status, `Riot API responded ${res.status}`)
   return res.json()
 }
 
-function assertKey(apiKey) {
-  if (!apiKey) {
-    const e = new Error('Server is missing RIOT_API_KEY — add it to .env and restart the dev server.')
-    e.status = 500
-    throw e
-  }
-}
-
-async function resolvePuuid(base, apiKey, gameName, tagLine) {
+async function resolvePuuid({ apiKey, region, gameName, tagLine }) {
   const account = await riotGet(
-    `${base}/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine)}`,
+    `${accountHost(region)}/riot/account/v1/accounts/by-riot-id/${encodeURIComponent(gameName)}/${encodeURIComponent(tagLine)}`,
     apiKey,
   )
   return account.puuid
 }
 
-// Turn a match id into a compact game record for this player.
-async function fetchGame(base, apiKey, puuid, matchId) {
-  const match = await riotGet(`${base}/lol/match/v5/matches/${matchId}`, apiKey)
+async function listMatchIds({ apiKey, region, puuid, count, queues, type, startTime, endTime }) {
+  const url = (params) =>
+    `${host(region)}/lol/match/v5/matches/by-puuid/${encodeURIComponent(puuid)}/ids?${new URLSearchParams(params)}`
+  // Page by exact queue id, or by a `type` Riot merges across its queues (for
+  // modes like Arena whose queue ids drift across seasons), or everything.
+  const sources = queues.length ? queues.map((queue) => ({ queue })) : [type ? { type } : {}]
+  const range = {}
+  if (startTime) range.startTime = startTime
+  if (endTime) range.endTime = endTime
+
+  const ids = new Set()
+  for (const source of sources) {
+    if (count) {
+      for (const id of await riotGet(url({ ...source, start: 0, count }), apiKey)) ids.add(id)
+      continue
+    }
+    for (let start = 0; ids.size < MAX_IDS; start += 100) {
+      const page = await riotGet(url({ ...source, ...range, start, count: 100 }), apiKey)
+      for (const id of page) ids.add(id)
+      if (page.length < 100) break
+    }
+  }
+  return [...ids]
+}
+
+// A match as a compact game record for this player, or null if it shouldn't count.
+function toGame(match, matchId, puuid) {
   const me = match.info?.participants?.find((p) => p.puuid === puuid)
   if (!me) return null
   // Skip remakes: an early surrender means the game was cancelled (someone didn't
@@ -69,92 +94,69 @@ async function fetchGame(base, apiKey, puuid, matchId) {
   }
 }
 
-/**
- * "Last N" fetch: a single page of recent match ids (optionally narrowed by
- * queue or type), then their details. Riot merges queues chronologically for
- * `type`, so this stays cheap for a recent-games scan.
- */
-export async function fetchRecentGames({ apiKey, gameName, tagLine, region, count = 20, queue, type }) {
-  assertKey(apiKey)
-  const base = host(region)
-  const puuid = await resolvePuuid(base, apiKey, gameName, tagLine)
-
-  const idParams = new URLSearchParams({ start: '0', count: String(Math.min(Math.max(count, 1), 50)) })
-  if (queue) idParams.set('queue', String(queue))
-  else if (type) idParams.set('type', type)
-  const matchIds = await riotGet(`${base}/lol/match/v5/matches/by-puuid/${puuid}/ids?${idParams}`, apiKey)
-
+// Fetch details for a batch. Ids we couldn't get to come back in `pending`, so
+// a rate limit partway through never throws away the games already fetched.
+async function fetchGames({ apiKey, region, puuid, ids }) {
+  const queue = [...ids]
+  const pending = []
   const games = []
-  for (const matchId of matchIds) {
-    const game = await fetchGame(base, apiKey, puuid, matchId)
-    if (game) games.push(game)
-  }
-  return { puuid, games }
-}
-
-// How many match *details* one import may fetch. Sits under the dev-key budget
-// of 100 requests / 2 min (leaving room for the id + account requests).
-const DETAIL_CAP = 80
-
-/**
- * "By date" fetch: page through ALL match ids in [startTime, endTime] for the
- * given queue ids (empty = all queues), then fetch details up to DETAIL_CAP.
- * Fetching by exact queue id means every detail we spend is a keeper (no wasted
- * Arena fetches for a Summoner's-Rift filter).
- */
-export async function fetchGamesInRange({
-  apiKey,
-  gameName,
-  tagLine,
-  region,
-  queues = [],
-  type, // paginate by `type` (e.g. 'normal') instead of queue ids
-  keepMode, // keep only this gameMode (e.g. 'CHERRY' for Arena)
-  startTime,
-  endTime,
-}) {
-  assertKey(apiKey)
-  const base = host(region)
-  const puuid = await resolvePuuid(base, apiKey, gameName, tagLine)
-
-  // Where to page from: explicit queue ids (efficient — every fetch is a keeper),
-  // or a single `type` that Riot merges across its queues (used for gameMode-based
-  // filters like Arena, whose queue ids drift across seasons), or everything.
-  const sources = queues.length
-    ? queues.map((q) => ['queue', q])
-    : type
-      ? [['type', type]]
-      : [[null, null]]
-
-  const idSet = new Set()
-  for (const [param, val] of sources) {
-    let start = 0
-    // Page (100 at a time) until the range is exhausted or we have enough
-    // candidates to fill the cap.
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const p = new URLSearchParams({ start: String(start), count: '100' })
-      if (param) p.set(param, String(val))
-      if (startTime) p.set('startTime', String(startTime))
-      if (endTime) p.set('endTime', String(endTime))
-      const page = await riotGet(`${base}/lol/match/v5/matches/by-puuid/${puuid}/ids?${p}`, apiKey)
-      for (const id of page) idSet.add(id)
-      if (page.length < 100 || idSet.size >= DETAIL_CAP * 2) break
-      start += page.length
+  let error = null
+  const worker = async () => {
+    while (queue.length && !error) {
+      const id = queue.shift()
+      try {
+        const game = toGame(await riotGet(`${host(region)}/lol/match/v5/matches/${id}`, apiKey), id, puuid)
+        if (game) games.push(game)
+      } catch (e) {
+        if (e.status === 404) continue // listed by Riot but no longer available
+        pending.push(id)
+        error = error ?? e
+      }
     }
   }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker))
+  pending.push(...queue)
+  if (error && pending.length === ids.length) throw error
+  return { games, pending, retryAfter: error?.retryAfter ?? null }
+}
 
-  const totalFound = idSet.size
-  const ids = [...idSet].slice(0, DETAIL_CAP)
+/** Handle one /api/riot/matches request. Returns { status, body }. */
+export async function handleMatches(q, apiKey) {
+  try {
+    if (!apiKey) throw httpError(500, 'Server is missing RIOT_API_KEY — add it to .env and restart the dev server.')
+    const { region, gameName, tagLine, step } = q
+    if (!REGIONS.has(region)) throw httpError(400, 'Unknown region')
 
-  const games = []
-  for (const matchId of ids) {
-    const game = await fetchGame(base, apiKey, puuid, matchId)
-    if (!game) continue
-    if (keepMode && game.gameMode !== keepMode) continue // e.g. keep only Arena
-    games.push(game)
+    if (step === 'games') {
+      const ids = String(q.ids || '').split(',').filter(Boolean)
+      if (!q.puuid || !ids.length || ids.length > MAX_BATCH || !ids.every((id) => MATCH_ID.test(id))) {
+        throw httpError(400, 'Bad puuid or match ids')
+      }
+      return { status: 200, body: await fetchGames({ apiKey, region, puuid: String(q.puuid), ids }) }
+    }
+
+    if (!gameName || !tagLine) throw httpError(400, 'Missing gameName or tagLine')
+    const puuid = await resolvePuuid({ apiKey, region, gameName, tagLine })
+    const ids = await listMatchIds({
+      apiKey,
+      region,
+      puuid,
+      count: q.range === 'date' ? null : Math.min(Math.max(Number(q.count) || 20, 1), 100),
+      queues: String(q.queues || q.queue || '').split(',').map(Number).filter((n) => n > 0),
+      type: q.type,
+      startTime: q.startTime,
+      endTime: q.endTime,
+    })
+    if (step === 'ids') return { status: 200, body: { puuid, ids } }
+
+    // No step: a tab still running the version from before batched imports. Give
+    // it one capped response in the old shape.
+    const first = ids.slice(0, 60)
+    const { games } = first.length ? await fetchGames({ apiKey, region, puuid, ids: first }) : { games: [] }
+    const kept = q.keepMode ? games.filter((g) => g.gameMode === q.keepMode) : games
+    return { status: 200, body: { puuid, games: kept, totalFound: ids.length, truncated: ids.length > first.length } }
+  } catch (e) {
+    const status = e.status || 500
+    return { status, body: { error: e.message, status, retryAfter: e.retryAfter } }
   }
-  games.sort((a, b) => (b.date ?? 0) - (a.date ?? 0)) // newest first
-
-  return { puuid, games, totalFound, truncated: totalFound > DETAIL_CAP }
 }

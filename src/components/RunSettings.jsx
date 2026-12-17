@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { COMPLETION_MODES } from '../run.js'
 import { CLASSES } from '../constants.js'
+import { formatShortDate } from '../importPlan.js'
 import Icon from './Icon.jsx'
 
 // What each destructive action asks before it runs.
@@ -32,6 +33,8 @@ export default function RunSettings({
   onDeleteRun,
   onResetRun,
   onDeleteData,
+  getBackups,
+  onRestoreBackup,
   onClose,
 }) {
   const [mode, setMode] = useState(run.completionMode)
@@ -40,14 +43,23 @@ export default function RunSettings({
   const [name, setName] = useState('')
   const [confirming, setConfirming] = useState(null) // null | key of CONFIRMS
   const [actionError, setActionError] = useState(null)
+  const [backups, setBackups] = useState(null) // null = list closed
 
   function startNaming(kind) {
+    setBackups(null)
     setConfirming(null)
     setNaming(kind)
     setName(kind === 'rename' ? run.name : `Run ${runCount + 1}`)
   }
 
+  function toggleBackups() {
+    setNaming(null)
+    setConfirming(null)
+    setBackups((b) => (b ? null : getBackups()))
+  }
+
   function startConfirm(kind) {
+    setBackups(null)
     setNaming(null)
     setActionError(null)
     setConfirming(kind)
@@ -174,6 +186,36 @@ export default function RunSettings({
         </div>
       )}
 
+      {backups && (
+        <div id="run-backups" className="settings-inline settings-backups">
+          <p className="settings-hint">
+            {backups.length
+              ? 'Saved automatically in this browser. Restoring adds the backup as a new run and leaves your other runs alone.'
+              : 'No backups in this browser yet. One is saved automatically once a run has games in it.'}
+          </p>
+          {backups.length > 0 && (
+            <ul>
+              {backups.map((b) => (
+                <li key={`${b.runId}-${b.savedAt}`}>
+                  <span className="backup-name">{b.run.name}</span>
+                  <span className="backup-meta num">
+                    {formatShortDate(b.day)} · {b.games} {b.games === 1 ? 'game' : 'games'} · {b.won} won
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => onRestoreBackup(b)}
+                    aria-label={`Restore ${b.run.name} from ${formatShortDate(b.day)}, ${b.games} games`}
+                  >
+                    Restore
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="settings-footer">
         <div className="settings-runs">
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => startNaming('new')}>
@@ -184,6 +226,15 @@ export default function RunSettings({
           </button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => startConfirm('reset')}>
             Reset progress
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={toggleBackups}
+            aria-expanded={!!backups}
+            aria-controls="run-backups"
+          >
+            Backups
           </button>
           {canDeleteRun && (
             <button type="button" className="btn btn-ghost btn-sm danger" onClick={() => startConfirm('delete-run')}>

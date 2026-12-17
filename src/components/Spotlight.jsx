@@ -25,6 +25,7 @@ export default function Spotlight({
   optionsOpen,
   onQuickImport,
   onFirstImport,
+  onStopImport,
   onToggleOptions,
   onDismissRecap,
   onAddGame,
@@ -116,9 +117,12 @@ export default function Spotlight({
           </p>
         )}
         {importState.busy && (
-          <p className="import-status" role="status">
-            {importState.busyMessage}
-          </p>
+          <div className="import-status">
+            <p role="status">{importState.busyMessage}</p>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onStopImport}>
+              Stop
+            </button>
+          </div>
         )}
 
         <button
@@ -249,7 +253,7 @@ function FirstImport({ busy, onImport }) {
 }
 
 function ImportRecap({ recap, onDismiss, onJumpTo }) {
-  const { added, skipped, unmatched, truncated, totalFound, champions } = recap
+  const { added, skipped, unmatched, champions } = recap
   const finished = champions.filter((c) => c.completedNow)
   return (
     <div className="recap" role="status">
@@ -285,14 +289,12 @@ function ImportRecap({ recap, onDismiss, onJumpTo }) {
           ))}
         </ul>
       )}
-      {(skipped > 0 || unmatched > 0 || truncated || champions.length > 6) && (
+      {(skipped > 0 || unmatched > 0 || champions.length > 6) && (
         <p className="recap-note">
           {[
             champions.length > 6 && `+${champions.length - 6} more champions`,
             skipped > 0 && `${skipped} already logged`,
             unmatched > 0 && `${unmatched} not in this run’s pool`,
-            truncated &&
-              `${totalFound} games found; one import fetches up to 80, so import again for the rest`,
           ]
             .filter(Boolean)
             .join(' · ')}

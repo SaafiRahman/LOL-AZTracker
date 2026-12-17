@@ -3,8 +3,8 @@ import { fetchChampions } from './api/dataDragon.js'
 import { emptyEntry } from './storage/storage.js'
 import { isComplete, isWon, gamesPlayed, gamesToWin } from './run.js'
 import { uid, todayISO, toISODate } from './util.js'
-import { importMatches, importMatchesByDate } from './api/riot.js'
-import { lastImportDate, quickImportOptions } from './importPlan.js'
+import { importGames, insertGame } from './importer.js'
+import { lastImportDate, quickImportOptions, formatShortDate } from './importPlan.js'
 import { useAuth } from './auth.js'
 import { useStore } from './useStore.js'
 import TopBar from './components/TopBar.jsx'
@@ -33,6 +33,15 @@ function readFlag(key) {
   }
 }
 
+function importMessage({ phase, done, total, seconds }) {
+  if (phase === 'listing') return 'Looking up your matches on Riot…'
+  const progress = total ? `${done} of ${total} games` : ''
+  if (phase === 'waiting') {
+    return `Riot asked us to slow down. Carrying on in about ${seconds} seconds${progress && `, ${progress} so far`}. Keep this tab open.`
+  }
+  return `Importing ${progress}…`
+}
+
 const poolFor = (champions, classFilter) =>
   classFilter?.length ? champions.filter((c) => c.tags?.some((t) => classFilter.includes(t))) : champions
 
@@ -56,6 +65,7 @@ export default function App() {
   const [whatsNewSeen, setWhatsNewSeen] = useState(() => readFlag(WHATS_NEW_KEY) === '1')
   const [whatsNewReady, setWhatsNewReady] = useState(false)
   const toastTimer = useRef(null)
+  const importAbort = useRef(null)
 
   // Load the champion roster once on mount.
   useEffect(() => {
@@ -161,6 +171,12 @@ export default function App() {
   function handleRenameRun(name) {
     store.renameRun(activeRun.id, name)
   }
+  function handleRestoreBackup(backup) {
+    const name = `${backup.run.name} (${formatShortDate(backup.day)} backup)`
+    if (!store.restoreBackup(backup, name)) return
+    setSettingsOpen(false)
+    showToast(`Restored as “${name}”. Your other runs are unchanged.`)
+  }
   function handleDeleteRun() {
     const name = activeRun.name
     store.deleteRun(activeRun.id)
@@ -182,53 +198,33 @@ export default function App() {
     return { total: p.length, completed }
   }
 
-  // Fetch games from Riot and append them (as source:'riot') to the matching
-  // champions in this run's pool, skipping already-imported matches. Leaves a
-  // per-champion recap in the spotlight.
+  // Import games from Riot into the run that's active now, a batch at a time (see
+  // importer.js). Each batch is saved as it lands. Leaves a per-champion recap in
+  // the spotlight.
   async function runImport(opts) {
-    const { mode: range, gameName, tagLine, region, queueKey } = opts
-    setImportState({
-      busy: true,
-      busyMessage: range === 'date' ? 'Paging through your match history on Riot…' : 'Fetching your recent matches from Riot…',
-      error: null,
-      recap: null,
-    })
-    try {
-      const result =
-        range === 'date'
-          ? await importMatchesByDate({
-              gameName,
-              tagLine,
-              region,
-              queues: opts.queues,
-              type: opts.type,
-              keepMode: opts.keepMode,
-              startTime: opts.startTime,
-              endTime: opts.endTime,
-            })
-          : await importMatches({ gameName, tagLine, region, count: opts.count, fetchParams: opts.fetchParams, keep: opts.keep })
-      // Remember the Riot ID, region and queue so "Import new games" repeats them.
-      store.setRiotAccount({ gameName, tagLine, region, queueKey })
+    const { gameName, tagLine, region, queueKey } = opts
+    const runId = activeRun.id
+    const before = runChampions
+    const controller = new AbortController()
+    importAbort.current = controller
 
-      // Match-V5 championName matches Data Dragon ids (compared case-insensitively).
-      const byId = new Map(pool.map((c) => [c.id.toLowerCase(), c]))
-      const existing = new Set()
-      for (const e of Object.values(runChampions)) for (const g of e.games) if (g.matchId) existing.add(g.matchId)
-      // Oldest-first so the appended log stays chronological (like manual entries).
-      const ordered = [...result.games].sort((a, b) => (a.date ?? 0) - (b.date ?? 0))
+    // Match-V5 championName matches Data Dragon ids (compared case-insensitively).
+    const byId = new Map(pool.map((c) => [c.id.toLowerCase(), c]))
+    const known = new Set()
+    for (const e of Object.values(before)) for (const g of e.games) if (g.matchId) known.add(g.matchId)
 
-      let added = 0
-      let skipped = 0
-      let unmatched = 0
-      const touched = new Map() // champ id → { wins, losses }
-      let recapChamps = []
-      store.mutateChampions((prev) => {
+    let added = 0
+    let unmatched = 0
+    let latest = before
+    let runGone = false
+    const touched = new Map() // champ id → { wins, losses }
+
+    function onGames(games) {
+      const saved = store.mutateRunChampions(runId, (prev) => {
         const next = { ...prev }
-        for (const m of ordered) {
-          if (existing.has(m.matchId)) {
-            skipped += 1
-            continue
-          }
+        for (const m of games) {
+          if (known.has(m.matchId)) continue
+          known.add(m.matchId)
           const champ = byId.get((m.championName || '').toLowerCase())
           if (!champ) {
             unmatched += 1
@@ -245,41 +241,66 @@ export default function App() {
             deaths: m.deaths,
             assists: m.assists,
           }
-          next[champ.id] = { ...current, games: [...current.games, game] }
-          existing.add(m.matchId)
+          next[champ.id] = { ...current, games: insertGame(current.games, game) }
           added += 1
           const t = touched.get(champ.id) ?? { wins: 0, losses: 0 }
           t[m.win ? 'wins' : 'losses'] += 1
           touched.set(champ.id, t)
         }
-        recapChamps = pool
-          .filter((c) => touched.has(c.id))
-          .map((c) => {
-            const before = prev[c.id] ?? emptyEntry()
-            const after = next[c.id]
-            return {
-              id: c.id,
-              name: c.name,
-              iconUrl: c.iconUrl,
-              ...touched.get(c.id),
-              completedNow: !isComplete(before, mode) && isComplete(after, mode),
-              gamesToWin: gamesToWin(after),
-            }
-          })
+        latest = next
         return next
       })
+      runGone = !saved
+      return saved
+    }
 
+    const recap = (skipped) => ({
+      added,
+      skipped,
+      unmatched,
+      champions: pool
+        .filter((c) => touched.has(c.id))
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          iconUrl: c.iconUrl,
+          ...touched.get(c.id),
+          completedNow: !isComplete(before[c.id] ?? emptyEntry(), mode) && isComplete(latest[c.id], mode),
+          gamesToWin: gamesToWin(latest[c.id]),
+        })),
+    })
+
+    setImportState({ busy: true, busyMessage: importMessage({ phase: 'listing' }), error: null, recap: null })
+    try {
+      const { skipped, stopped } = await importGames({
+        opts,
+        known: new Set(known),
+        signal: controller.signal,
+        onGames,
+        onStatus: (s) => setImportState((prev) => ({ ...prev, busyMessage: importMessage(s) })),
+      })
+      // Remember the Riot ID, region and queue so "Import new games" repeats them.
+      if (!runGone) store.setRiotAccount({ gameName, tagLine, region, queueKey })
       setImportState({
         busy: false,
         busyMessage: '',
-        error: null,
-        recap: { added, skipped, unmatched, truncated: result.truncated, totalFound: result.totalFound, champions: recapChamps },
+        error: runGone ? 'The import stopped because that run is no longer open.' : null,
+        recap: stopped && added === 0 ? null : recap(skipped),
       })
-      setOptionsOpen(false)
+      if (!stopped) setOptionsOpen(false)
     } catch (e) {
-      setImportState({ busy: false, busyMessage: '', error: e.message, recap: null })
+      setImportState({
+        busy: false,
+        busyMessage: '',
+        error: added > 0 ? `${e.message} The games imported so far are saved. Run the same import again for the rest.` : e.message,
+        recap: added > 0 ? recap(0) : null,
+      })
     }
   }
+
+  const stopImport = () => importAbort.current?.abort()
+  // Signing in or out swaps the whole store, so an import can't carry on across it.
+  useEffect(() => stopImport, [auth.user?.uid])
 
   const sinceDate = useMemo(() => lastImportDate(runChampions), [runChampions])
 
@@ -514,6 +535,8 @@ export default function App() {
           onDeleteRun={handleDeleteRun}
           onResetRun={handleReset}
           onDeleteData={handleDeleteData}
+          getBackups={store.getBackups}
+          onRestoreBackup={handleRestoreBackup}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -533,6 +556,7 @@ export default function App() {
           importState={importState}
           optionsOpen={optionsOpen}
           onQuickImport={quickImport}
+          onStopImport={stopImport}
           onFirstImport={firstImport}
           onToggleOptions={() => setOptionsOpen((o) => !o)}
           onDismissRecap={() => setImportState((s) => ({ ...s, recap: null }))}

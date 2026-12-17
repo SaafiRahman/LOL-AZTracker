@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { doc, onSnapshot, runTransaction, setDoc, deleteDoc } from 'firebase/firestore'
 import { db, firebaseEnabled } from './firebase.js'
-import { loadStore, saveStore, clearStore, normalizeStore, createRun } from './storage/storage.js'
+import { loadStore, saveStore, clearStore, normalizeStore, normalizeRun, createRun } from './storage/storage.js'
+import { saveBackups, listBackups, clearBackups } from './storage/backups.js'
+import { uid as newId } from './util.js'
 
 const WRITE_DEBOUNCE_MS = 600
+const BACKUP_DELAY_MS = 2000
 
 /**
  * Persistence for the whole store ({ activeRunId, runs }).
@@ -167,13 +170,25 @@ export function useStore(user) {
     }
   }, [cloud, user?.uid, writeCloud])
 
-  // Commit a whole new store: update ref synchronously, then persist.
+  // Keep a local backup of whatever is loaded, shortly after it settles.
+  const owner = cloud ? user.uid : 'local'
+  useEffect(() => {
+    if (!ready || (cloud && loadedUid.current !== owner)) return undefined
+    const t = setTimeout(() => {
+      if (!deletingRef.current) saveBackups(owner, store)
+    }, BACKUP_DELAY_MS)
+    return () => clearTimeout(t)
+  }, [store, ready, cloud, owner])
+
+  // Commit a whole new store: update ref synchronously, then persist. Returns
+  // false if nothing was saved.
   const commit = useCallback(
     (next) => {
-      if (cloud && loadedUid.current !== user.uid) return // see the load effect
+      if (cloud && loadedUid.current !== user.uid) return false // see the load effect
       storeRef.current = next
       setStore(next)
       scheduleWrite()
+      return true
     },
     [cloud, user?.uid, scheduleWrite],
   )
@@ -193,6 +208,17 @@ export function useStore(user) {
   const mutateChampions = useCallback(
     (fn) => updateActiveRun((run) => ({ ...run, champions: fn(run.champions) })),
     [updateActiveRun],
+  )
+  // Same, for one specific run: an import keeps writing to the run it started in
+  // even if the player switches runs meanwhile. Returns false if that run is gone.
+  const mutateRunChampions = useCallback(
+    (runId, fn) => {
+      const cur = storeRef.current
+      const run = cur.runs[runId]
+      if (!run) return false
+      return commit({ ...cur, runs: { ...cur.runs, [runId]: { ...run, champions: fn(run.champions) } } })
+    },
+    [commit],
   )
   const setCompletionMode = useCallback(
     (mode) => updateActiveRun((run) => ({ ...run, completionMode: mode })),
@@ -251,6 +277,18 @@ export function useStore(user) {
     [commit],
   )
 
+  // Restoring adds the backup as a new run next to the others, so it can never
+  // overwrite anything.
+  const getBackups = useCallback(() => listBackups(owner), [owner])
+  const restoreBackup = useCallback(
+    (backup, name) => {
+      const cur = storeRef.current
+      const run = { ...normalizeRun(backup.run), id: newId(), name, createdAt: Date.now() }
+      return commit({ ...cur, activeRunId: run.id, runs: { ...cur.runs, [run.id]: run } })
+    },
+    [commit],
+  )
+
   const setRiotAccount = useCallback(
     (riotAccount) => commit({ ...storeRef.current, riotAccount }),
     [commit],
@@ -269,11 +307,13 @@ export function useStore(user) {
       deletingRef.current = true
       try {
         await deleteDoc(doc(db, 'users', user.uid))
+        clearBackups(user.uid, 'local')
       } catch (e) {
         deletingRef.current = false
         throw e
       }
     } else {
+      clearBackups('local')
       applyStore(normalizeStore(null))
     }
   }, [cloud, user?.uid, applyStore])
@@ -292,6 +332,9 @@ export function useStore(user) {
     deleteRun,
     setRiotAccount,
     mutateChampions,
+    mutateRunChampions,
+    getBackups,
+    restoreBackup,
     setCompletionMode,
     setClassFilter,
     resetActiveRun,

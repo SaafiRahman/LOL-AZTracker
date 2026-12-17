@@ -46,7 +46,7 @@ export function quickImportOptions({ account, sinceDate }) {
       ...id,
       queues: filter.queues,
       type: filter.dateType,
-      keepMode: filter.dateKeepMode,
+      keep: filter.keep,
       startTime: Math.floor(new Date(`${sinceDate}T00:00:00`).getTime() / 1000),
     }
   }
@@ -66,7 +66,7 @@ export function formImportOptions({ gameName, tagLine, region, queueKey, rangeMo
       ...id,
       queues: filter.queues,
       type: filter.dateType,
-      keepMode: filter.dateKeepMode,
+      keep: filter.keep,
       startTime: Math.floor(new Date(`${from}T00:00:00`).getTime() / 1000),
       endTime: to ? Math.floor(new Date(`${to}T23:59:59`).getTime() / 1000) : undefined,
     }
