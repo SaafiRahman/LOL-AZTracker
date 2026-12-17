@@ -433,6 +433,24 @@ export default function App() {
     runList.length > 1 ||
     stats.totalGames > 0
 
+  // Signed in, but the cloud save couldn't be read. Never show an empty run here:
+  // it looks like lost progress, and editing it would replace the real save.
+  if (auth.user && store.cloudUnavailable) {
+    return (
+      <div className="app">
+        <div className="centered-msg error" role="alert">
+          <p>Couldn’t load your saved run.</p>
+          <p className="error-detail">
+            This is a connection problem. Nothing in your cloud save has been changed.
+          </p>
+          <button type="button" className="btn btn-primary" onClick={store.retryCloud}>
+            Try again
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   if (loadState === 'loading' || !auth.ready || !storeReady || !activeRun) {
     return (
       <div className="app">
@@ -479,6 +497,7 @@ export default function App() {
         onShare={() => setShareOpen(true)}
         auth={auth}
         syncing={syncing}
+        saveFailed={store.saveFailed}
       />
 
       {settingsOpen && (
