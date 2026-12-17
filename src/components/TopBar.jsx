@@ -2,7 +2,7 @@ import Icon from './Icon.jsx'
 
 // Slim app bar: product name, run switcher, and the few global actions. Run
 // management, completion rules and account deletion live in Run settings.
-export default function TopBar({ runs, activeRunId, onSelectRun, settingsOpen, onToggleSettings, onShare, auth, syncing }) {
+export default function TopBar({ runs, activeRunId, onSelectRun, settingsOpen, onToggleSettings, onShare, auth, syncing, saveFailed }) {
   return (
     <header className="topbar">
       <h1 className="brand-heading">
@@ -40,9 +40,11 @@ export default function TopBar({ runs, activeRunId, onSelectRun, settingsOpen, o
         </button>
         {auth.firebaseEnabled &&
           (auth.user ? (
-            <span className="account" title={syncing ? 'Syncing…' : 'Synced to the cloud'}>
+            <span className="account" title={syncing ? 'Syncing…' : saveFailed ? 'Your last change didn’t save. Keep this tab open; the next change tries again.' : 'Synced to the cloud'}>
               {auth.user.photoURL && <img className="avatar" src={auth.user.photoURL} alt="" width={28} height={28} />}
-              <span className={`sync-state${syncing ? ' is-syncing' : ''}`}>{syncing ? 'Syncing' : 'Synced'}</span>
+              <span className={`sync-state${syncing ? ' is-syncing' : ''}`} role="status">
+                {syncing ? 'Syncing' : saveFailed ? 'Not saved' : 'Synced'}
+              </span>
               <button type="button" className="btn btn-ghost btn-sm" onClick={auth.logout}>
                 Sign out
               </button>
