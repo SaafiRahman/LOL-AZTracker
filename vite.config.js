@@ -38,7 +38,7 @@ function riotDevApi(env) {
                   queues: (url.searchParams.get('queues') || '')
                     .split(',')
                     .map((s) => Number(s.trim()))
-                    .filter(Number.isFinite),
+                    .filter((n) => n > 0),
                   type,
                   keepMode,
                   startTime,

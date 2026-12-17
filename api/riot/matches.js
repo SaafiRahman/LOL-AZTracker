@@ -23,7 +23,7 @@ export default async function handler(req, res) {
             queues: String(q.queues || '')
               .split(',')
               .map((s) => Number(s.trim()))
-              .filter(Number.isFinite),
+              .filter((n) => n > 0),
             type: q.type,
             keepMode: q.keepMode,
             startTime: q.startTime,
