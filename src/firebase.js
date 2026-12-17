@@ -5,7 +5,13 @@
 // intentionally not initialized — not needed for the tracker.
 
 import { initializeApp } from 'firebase/app'
-import { getAuth, GoogleAuthProvider } from 'firebase/auth'
+import {
+  initializeAuth,
+  browserLocalPersistence,
+  indexedDBLocalPersistence,
+  browserPopupRedirectResolver,
+  GoogleAuthProvider,
+} from 'firebase/auth'
 import { getFirestore } from 'firebase/firestore'
 
 const firebaseConfig = {
@@ -25,7 +31,14 @@ let googleProvider = null
 
 if (firebaseEnabled) {
   const app = initializeApp(firebaseConfig)
-  auth = getAuth(app)
+  // localStorage first: Firebase's IndexedDB persistence refuses to save while
+  // the page is hidden, which is exactly when the Google popup covers it (phones,
+  // full-screen windows), so sign-in failed with "Database is closing/hidden".
+  // IndexedDB stays in the list so anyone already signed in there is carried over.
+  auth = initializeAuth(app, {
+    persistence: [browserLocalPersistence, indexedDBLocalPersistence],
+    popupRedirectResolver: browserPopupRedirectResolver,
+  })
   db = getFirestore(app)
   googleProvider = new GoogleAuthProvider()
 }
